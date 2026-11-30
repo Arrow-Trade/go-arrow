@@ -72,6 +72,8 @@ type OptionChainRequest struct {
 	Exchange   Exchange `json:"exchange"`
 	Count      string   `json:"count"`
 	Expiry     string   `json:"expiry"`
+	Depth      string   `json:"depth,omitempty"`  // "1" adds the best bid and ask to every option; empty for none.
+	Greeks     bool     `json:"greeks,omitempty"` // true adds IV, delta, gamma, theta and vega to every option.
 }
 
 func (c *Client) GetOptionChain(req OptionChainRequest) (json.RawMessage, error) {

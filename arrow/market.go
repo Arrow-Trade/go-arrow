@@ -186,14 +186,89 @@ func (c *Client) GetInstruments(segment InstrumentSegment) ([][]string, error) {
 	return r.ReadAll()
 }
 
+// historicalBaseURL is the Historical Data API host; a variable so tests can point it at a stub.
+var historicalBaseURL = "https://historical-api.arrow.trade"
+
+// HistoricalRequest is the body of POST https://historical-api.arrow.trade/.
+// Cash segments (NSECM, BSECM) set Symbol without the series, e.g. "SBIN".
+// F&O segments (NSEFO, BSEFO, MCXFO) set Underlying, Expiry ("DD-Mon-YYYY") and
+// OptionType ("CE", "PE", or "XX" for futures), plus Strike in paise for options.
+// From and To are "YYYY-MM-DDTHH:MM:SS" in IST. Fields applies only to Interval "second".
+type HistoricalRequest struct {
+	ExchangeSegment string   `json:"exchangeSegment"`
+	Interval        string   `json:"interval"`
+	From            string   `json:"from"`
+	To              string   `json:"to"`
+	Symbol          string   `json:"symbol,omitempty"`
+	Underlying      string   `json:"underlying,omitempty"`
+	Expiry          string   `json:"expiry,omitempty"`
+	OptionType      string   `json:"optionType,omitempty"`
+	Strike          int64    `json:"strike,omitempty"`
+	OI              bool     `json:"oi,omitempty"`
+	Fields          []string `json:"fields,omitempty"`
+}
+
+// HistoricalContractsRequest is the body of POST https://historical-api.arrow.trade/contracts.
+// To may be at most one month after From. Without Underlying, All=false returns index underlyings only.
+type HistoricalContractsRequest struct {
+	ExchangeSegment string `json:"exchangeSegment"`
+	From            string `json:"from"`
+	To              string `json:"to"`
+	Underlying      string `json:"underlying,omitempty"`
+	All             bool   `json:"all,omitempty"`
+}
+
+// HistoricalExpiry lists the strikes (in paise) traded for one expiry, and whether a future exists.
+type HistoricalExpiry struct {
+	CE  []int64 `json:"CE"`
+	PE  []int64 `json:"PE"`
+	FUT bool    `json:"FUT"`
+}
+
+// GetHistoricalData fetches candles via POST https://historical-api.arrow.trade/.
+// The body is returned as-is: a JSON array of [time, open, high, low, close, volume(, oi)] rows,
+// or of objects for Interval "second" with Fields set. Prices are in paise.
+// See https://docs.arrow.trade/rest-api/historical-candle-data/
+func (c *Client) GetHistoricalData(req HistoricalRequest) (json.RawMessage, error) {
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.rawRequestAuth(historicalBaseURL+"/", "POST", payload)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimSpace(resp)), nil
+}
+
+// GetHistoricalContracts lists F&O contracts with a day candle in the range,
+// keyed by underlying, then expiry ("YYYY-MM-DD").
+func (c *Client) GetHistoricalContracts(req HistoricalContractsRequest) (map[string]map[string]HistoricalExpiry, error) {
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.rawRequestAuth(historicalBaseURL+"/contracts", "POST", payload)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]map[string]HistoricalExpiry
+	if err := json.Unmarshal(resp, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GetCandleData calls the Historical Data API (GET /candle/:exchange/:token/:interval).
+//
+// Deprecated: the GET endpoint is retired on 1 January 2027. Use GetHistoricalData.
 // Query parameters from and to must be in yyyy-MM-ddTHH:mm:ss form; oi adds oi=1 (NFO only, extra OHLC field in each row).
 // On success the body is a JSON array of candle rows (arrays), as in the docs — not the usual REST {data,status} envelope.
 // On failure the HTTP API may return 4xx JSON such as {"status":"error","errorMessage":"invalid token","errorCode":"BadRequestError"}:
 // that means the exchange/token pair is not recognised (wrong segment or expired derivatives token), not a client-side parse error.
 // See https://docs.arrow.trade/rest-api/historical-candle-data/
 func (c *Client) GetCandleData(exchange Exchange, token, interval, fromTimestamp, toTimestamp string, oi bool) (json.RawMessage, error) {
-	base := "https://historical-api.arrow.trade"
+	base := historicalBaseURL
 	q := url.Values{}
 	q.Set("from", fromTimestamp)
 	q.Set("to", toTimestamp)

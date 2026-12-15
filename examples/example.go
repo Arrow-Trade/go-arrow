@@ -36,9 +36,16 @@ import (
 const logFile = "api_test.log"
 
 var (
-	testSymbol = "RELIANCE-EQ"
-	testIndex  = "NIFTY"
-	testExpiry = "16-JUN-2026"
+	testSymbol    = "RELIANCE-EQ"
+	testBSESymbol = "RELIANCE"
+	testIndex     = "NIFTY"
+	testBSEIndex  = "SENSEX"
+	testExpiry    = "16-JUN-2026"
+	testMCXFO     = "" // resolved at startup to the nearest live GOLDPETAL future unless TEST_MCXFO_SYMBOL is set
+	testMCXToken  = ""
+
+	// placedOrders holds order numbers this run placed, so cleanup never touches other orders.
+	placedOrders = map[string]bool{}
 )
 
 type apiResult struct {
@@ -64,6 +71,12 @@ func main() {
 	if s := strings.TrimSpace(os.Getenv("TEST_EXPIRY")); s != "" {
 		testExpiry = s
 	}
+	if s := strings.TrimSpace(os.Getenv("TEST_BSE_SYMBOL")); s != "" {
+		testBSESymbol = s
+	}
+	if s := strings.TrimSpace(os.Getenv("TEST_MCXFO_SYMBOL")); s != "" {
+		testMCXFO = s
+	}
 
 	userID := os.Getenv("USER_ID")
 	password := os.Getenv("PASSWORD")
@@ -77,7 +90,8 @@ func main() {
 
 	_ = os.WriteFile(logFile, []byte(fmt.Sprintf("API smoke test %s\n", time.Now().Format(time.RFC3339))), 0o644)
 
-	client := arrow.NewClient(appID, appSecret)
+	// Full instrument CSVs (all/nse) take longer than the 10s default.
+	client := arrow.NewClientWithTimeout(appID, appSecret, 60*time.Second)
 	if truthy(os.Getenv("SDK_DEBUG")) {
 		client.SetDebug(true)
 	}
@@ -90,6 +104,26 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("Login OK, token length:", len(client.GetToken()))
+
+	if testMCXFO == "" {
+		sym, tok, err := nearestMCXFuture(client, "GOLDPETAL", time.Now())
+		if err != nil {
+			fmt.Println("MCXFO symbol lookup failed:", err)
+		}
+		testMCXFO, testMCXToken = sym, tok
+		fmt.Println("MCXFO test symbol:", testMCXFO)
+	}
+
+	runAPI("LoginURL", false, &results, func() (any, error) {
+		return fmt.Sprintf("https://app.arrow.trade/app/login?appId=%s", appID), nil
+	})
+	runAPI("GetToken", false, &results, func() (any, error) {
+		tok := client.GetToken()
+		if tok == "" {
+			return nil, fmt.Errorf("empty token after login")
+		}
+		return fmt.Sprintf("len=%d", len(tok)), nil
+	})
 
 	// --- User & portfolio ---
 	runAPI("GetUserDetails", false, &results, func() (any, error) {
@@ -112,7 +146,7 @@ func main() {
 	})
 
 	// --- Margin ---
-	runAPI("GetMargin", false, &results, func() (any, error) {
+	runAPI("GetMargin (NSE)", false, &results, func() (any, error) {
 		return client.GetMargin(arrow.MarginRequest{
 			Exchange:         arrow.ExchangeNSE,
 			Symbol:           testSymbol,
@@ -124,41 +158,155 @@ func main() {
 			IncludePositions: false,
 		})
 	})
-	runAPI("GetBasketMargin", false, &results, func() (any, error) {
+	runAPI("GetMargin (BSE)", false, &results, func() (any, error) {
+		return client.GetMargin(arrow.MarginRequest{
+			Exchange:         arrow.ExchangeBSE,
+			Symbol:           testBSESymbol,
+			Quantity:         "1",
+			Price:            "250000",
+			Product:          arrow.ProductCNC,
+			TransactionType:  arrow.TransactionTypeBuy,
+			Order:            arrow.OrderTypeLimit,
+			IncludePositions: false,
+		})
+	})
+	runAPI("GetBasketMargin (NSE+BSE+MCXFO)", false, &results, func() (any, error) {
+		return client.GetBasketMargin(arrow.BasketMarginRequest{
+			Orders: []arrow.MarginRequest{
+				{
+					Exchange:         arrow.ExchangeNSE,
+					Symbol:           testSymbol,
+					Quantity:         "1",
+					Price:            "250000",
+					Product:          arrow.ProductCNC,
+					TransactionType:  arrow.TransactionTypeBuy,
+					Order:            arrow.OrderTypeLimit,
+					IncludePositions: false,
+				},
+				{
+					Exchange:         arrow.ExchangeBSE,
+					Symbol:           testBSESymbol,
+					Quantity:         "1",
+					Price:            "250000",
+					Product:          arrow.ProductCNC,
+					TransactionType:  arrow.TransactionTypeBuy,
+					Order:            arrow.OrderTypeLimit,
+					IncludePositions: false,
+				},
+				{
+					Exchange:         arrow.ExchangeMCXFO,
+					Symbol:           testMCXFO,
+					Quantity:         "1",
+					Price:            "14300",
+					Product:          arrow.ProductNRML,
+					TransactionType:  arrow.TransactionTypeBuy,
+					Order:            arrow.OrderTypeLimit,
+					IncludePositions: false,
+				},
+			},
+			IncludePositions: false,
+		})
+	})
+
+	// --- Market data ---
+	var eqToken, bseToken, mcxToken string
+	runAPI("GetQuote (NSE LTP)", false, &results, func() (any, error) {
+		q, err := client.GetQuote(arrow.ExchangeNSE, testSymbol, arrow.InfoQuoteLTP)
+		if err != nil {
+			return nil, err
+		}
+		eqToken = tokenFromQuote(q)
+		return q, nil
+	})
+	runAPI("GetQuote (NSE OHLCV)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeNSE, testSymbol, arrow.InfoQuoteOHLCV)
+	})
+	runAPI("GetQuote (NSE FULL)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeNSE, testSymbol, arrow.InfoQuoteFull)
+	})
+	runAPI("GetQuote (BSE LTP)", false, &results, func() (any, error) {
+		q, err := client.GetQuote(arrow.ExchangeBSE, testBSESymbol, arrow.InfoQuoteLTP)
+		if err != nil {
+			return nil, err
+		}
+		bseToken = tokenFromQuote(q)
+		return q, nil
+	})
+	runAPI("GetQuote (BSE OHLCV)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeBSE, testBSESymbol, arrow.InfoQuoteOHLCV)
+	})
+	runAPI("GetQuote (INDEX NIFTY LTP)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeINDEX, testIndex, arrow.InfoQuoteLTP)
+	})
+	runAPI("GetQuote (INDEX NIFTY OHLCV)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeINDEX, testIndex, arrow.InfoQuoteOHLCV)
+	})
+	runAPI("GetQuote (INDEX SENSEX LTP)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeINDEX, testBSEIndex, arrow.InfoQuoteLTP)
+	})
+	runAPI("GetQuote (INDEX SENSEX OHLCV)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeINDEX, testBSEIndex, arrow.InfoQuoteOHLCV)
+	})
+	runAPI("GetQuote (MCXFO LTP)", false, &results, func() (any, error) {
+		q, err := client.GetQuote(arrow.ExchangeMCXFO, testMCXFO, arrow.InfoQuoteLTP)
+		if err != nil {
+			return nil, err
+		}
+		mcxToken = tokenFromQuote(q)
+		return q, nil
+	})
+	runAPI("GetQuote (MCXFO OHLCV)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeMCXFO, testMCXFO, arrow.InfoQuoteOHLCV)
+	})
+	runAPI("GetQuote (MCXFO FULL)", false, &results, func() (any, error) {
+		return client.GetQuote(arrow.ExchangeMCXFO, testMCXFO, arrow.InfoQuoteFull)
+	})
+	runAPI("GetQuotes (batch LTP)", false, &results, func() (any, error) {
+		return client.GetQuotes([]arrow.QuoteInstrument{
+			{Exchange: string(arrow.ExchangeNSE), Symbol: testSymbol},
+			{Exchange: string(arrow.ExchangeBSE), Symbol: testBSESymbol},
+			{Exchange: string(arrow.ExchangeINDEX), Symbol: testIndex},
+			{Exchange: string(arrow.ExchangeMCXFO), Symbol: testMCXFO},
+		}, arrow.InfoQuoteLTP)
+	})
+
+	mcxPrice := "14300"
+	if mcxToken != "" {
+		if q, err := client.GetQuote(arrow.ExchangeMCXFO, testMCXFO, arrow.InfoQuoteLTP); err == nil {
+			if ltp, err := strconv.ParseFloat(fmt.Sprint(q["ltp"]), 64); err == nil && ltp > 0 {
+				if ltp > 10_000 {
+					ltp /= 100
+				}
+				mcxPrice = fmt.Sprintf("%.2f", ltp)
+			}
+		}
+	}
+	runAPI("GetMargin (MCXFO)", false, &results, func() (any, error) {
+		return client.GetMargin(arrow.MarginRequest{
+			Exchange:         arrow.ExchangeMCXFO,
+			Symbol:           testMCXFO,
+			Quantity:         "1",
+			Price:            mcxPrice,
+			Product:          arrow.ProductNRML,
+			TransactionType:  arrow.TransactionTypeBuy,
+			Order:            arrow.OrderTypeLimit,
+			IncludePositions: false,
+		})
+	})
+	runAPI("GetBasketMargin (MCXFO)", false, &results, func() (any, error) {
 		return client.GetBasketMargin(arrow.BasketMarginRequest{
 			Orders: []arrow.MarginRequest{{
-				Exchange:         arrow.ExchangeNFO,
-				Symbol:           testSymbol,
+				Exchange:         arrow.ExchangeMCXFO,
+				Symbol:           testMCXFO,
 				Quantity:         "1",
-				Price:            "250000",
-				Product:          arrow.ProductCNC,
+				Price:            mcxPrice,
+				Product:          arrow.ProductNRML,
 				TransactionType:  arrow.TransactionTypeBuy,
 				Order:            arrow.OrderTypeLimit,
 				IncludePositions: false,
 			}},
 			IncludePositions: false,
 		})
-	})
-
-	// --- Market data ---
-	var eqToken string
-	runAPI("GetQuote (LTP)", false, &results, func() (any, error) {
-		q, err := client.GetQuote(arrow.ExchangeNSE, testSymbol, arrow.InfoQuoteLTP)
-		if err != nil {
-			return nil, err
-		}
-		if t, ok := q["token"]; ok {
-			eqToken = fmt.Sprint(t)
-		}
-		return q, nil
-	})
-	runAPI("GetQuotes (batch LTP)", false, &results, func() (any, error) {
-		return client.GetQuotes([]arrow.QuoteInstrument{
-			{Exchange: string(arrow.ExchangeNSE), Symbol: testSymbol},
-		}, arrow.InfoQuoteLTP)
-	})
-	runAPI("GetQuote (INDEX)", false, &results, func() (any, error) {
-		return client.GetQuote(arrow.ExchangeINDEX, testIndex, arrow.InfoQuoteLTP)
 	})
 
 	var ocSymbols arrow.OptionChainSymbolsByCategory
@@ -168,7 +316,11 @@ func main() {
 			return nil, err
 		}
 		ocSymbols = syms
-		return syms, nil
+		niftyN := 0
+		if idx, ok := syms["indices"]; ok {
+			niftyN = len(idx["INDEX:"+testIndex])
+		}
+		return map[string]int{"categories": len(syms), "niftyExpiries": niftyN}, nil
 	})
 
 	expiry := testExpiry
@@ -196,16 +348,14 @@ func main() {
 	runAPI("GetIndexList", false, &results, func() (any, error) {
 		return client.GetIndexList()
 	})
+	runAPI("GetInstruments (all, first 3 rows)", false, &results, func() (any, error) {
+		return firstInstrumentRows(client, arrow.InstrumentSegmentAll, 3)
+	})
 	runAPI("GetInstruments (nse, first 3 rows)", false, &results, func() (any, error) {
-		rows, err := client.GetInstruments(arrow.InstrumentSegmentNSE)
-		if err != nil {
-			return nil, err
-		}
-		n := 3
-		if len(rows) < n {
-			n = len(rows)
-		}
-		return rows[:n], nil
+		return firstInstrumentRows(client, arrow.InstrumentSegmentNSE, 3)
+	})
+	runAPI("GetInstruments (mcx, first 3 rows)", false, &results, func() (any, error) {
+		return firstInstrumentRows(client, arrow.InstrumentSegmentMCX, 3)
 	})
 
 	toT := time.Now()
@@ -215,15 +365,35 @@ func main() {
 	if eqToken == "" {
 		eqToken = "3045"
 	}
-	runAPI("GetCandleData (equity)", false, &results, func() (any, error) {
+	runAPI("GetCandleData (NSE)", false, &results, func() (any, error) {
 		raw, err := client.GetCandleData(arrow.ExchangeNSE, eqToken, "day", fromTS, toTS, false)
 		if err != nil {
 			return nil, err
 		}
 		return json.RawMessage(raw), nil
 	})
+	if bseToken == "" {
+		bseToken = "500325"
+	}
+	runAPI("GetCandleData (BSE)", false, &results, func() (any, error) {
+		raw, err := client.GetCandleData(arrow.ExchangeBSE, bseToken, "day", fromTS, toTS, false)
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(raw), nil
+	})
+	if mcxToken == "" {
+		mcxToken = testMCXToken
+	}
+	runAPI("GetCandleData (MCXFO)", false, &results, func() (any, error) {
+		raw, err := client.GetCandleData(arrow.ExchangeMCXFO, mcxToken, "day", fromTS, toTS, true)
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(raw), nil
+	})
 
-	runAPI("GetGreeks", true, &results, func() (any, error) {
+	runAPI("GetGreeks", false, &results, func() (any, error) {
 		instruments := greeksFromOptionChain(optionChain, 2)
 		if len(instruments) == 0 {
 			return nil, fmt.Errorf("no option-chain symbols for greeks")
@@ -235,52 +405,105 @@ func main() {
 		return json.RawMessage(raw), nil
 	})
 
-	// --- Order lifecycle (optional) ---
-	var standingOrderID string
-	if truthy(os.Getenv("PLACE_ORDER")) {
-		runAPI("PlaceOrder", false, &results, func() (any, error) {
-			resp, err := placeTestOrder(client)
+	// Order writes place real orders and CancelAllOrders cancels every open order
+	// on the account, so they only run with PLACE_ORDER=1.
+	placeOrders := truthy(os.Getenv("PLACE_ORDER"))
+	if placeOrders {
+		runOrderLifecycle(client, "NSE_CM", arrow.ExchangeNSE, testSymbol, arrow.ProductCNC, "1", false, &results)
+		runOrderLifecycle(client, "BSE_CM", arrow.ExchangeBSE, testBSESymbol, arrow.ProductCNC, "1", true, &results)
+		runOrderLifecycle(client, "MCXFO", arrow.ExchangeMCXFO, testMCXFO, arrow.ProductMIS, "1", true, &results)
+	} else {
+		fmt.Println("\nSkipping order writes (set PLACE_ORDER=1 to place/modify/cancel test orders).")
+	}
+
+	runAPI("GetOrderBook (MCXFO rows)", false, &results, func() (any, error) {
+		orders, err := client.GetOrderBook()
+		if err != nil {
+			return nil, err
+		}
+		return filterMCXFOOrders(orders), nil
+	})
+	runAPI("GetPositions (MCXFO rows)", false, &results, func() (any, error) {
+		pos, err := client.GetPositions()
+		if err != nil {
+			return nil, err
+		}
+		return filterMCXFOPositions(pos), nil
+	})
+	runAPI("GetTradeBook (MCXFO rows)", false, &results, func() (any, error) {
+		trades, err := client.GetTradeBook()
+		if err != nil {
+			return nil, err
+		}
+		return filterMCXFOTrades(trades), nil
+	})
+
+	var nfoNo, bfoNo string
+	if placeOrders {
+		runAPI("PlaceOrder (NFO ATM call)", true, &results, func() (any, error) {
+			resp, err := placeFOLimitBuy(client, ocSymbols, arrow.ExchangeNFO, testIndex, "INDEX:"+testIndex, "NIFTY", "65")
 			if err != nil {
 				return nil, err
 			}
-			standingOrderID = resp.Data.OrderNo
+			nfoNo = resp.Data.OrderNo
+			placedOrders[nfoNo] = true
 			return resp, nil
 		})
-	} else {
-		fmt.Println("\nSkipping PlaceOrder (set PLACE_ORDER=1 to test order placement).")
-	}
-
-	orders, _ := client.GetOrderBook()
-	for _, o := range orders {
-		if isStanding(o.OrderStatus) {
-			standingOrderID = o.ID
-			break
+		if nfoNo != "" {
+			runAPI("GetOrder (NFO)", false, &results, func() (any, error) {
+				return requireOrderNotPending(client, nfoNo)
+			})
 		}
-	}
-	if standingOrderID != "" {
-		runAPI("GetOrder", false, &results, func() (any, error) {
-			return client.GetOrder(standingOrderID)
+		runAPI("PlaceOrder (BFO ATM call)", true, &results, func() (any, error) {
+			resp, err := placeFOLimitBuy(client, ocSymbols, arrow.ExchangeBFO, testBSEIndex, "INDEX:"+testBSEIndex, "SENSEX", "20")
+			if err != nil {
+				return nil, err
+			}
+			bfoNo = resp.Data.OrderNo
+			placedOrders[bfoNo] = true
+			return resp, nil
 		})
-		if truthy(os.Getenv("PLACE_ORDER")) {
-			// runAPI("ModifyOrder", true, &results, func() (any, error) {
-			// 	return modifyTestOrder(client, standingOrderID)
-			// })
-			// runAPI("CancelOrder", true, &results, func() (any, error) {
-			// 	return nil, client.CancelOrder("regular", standingOrderID)
-			// })
+		if bfoNo != "" {
+			runAPI("GetOrder (BFO)", false, &results, func() (any, error) {
+				return requireOrderNotPending(client, bfoNo)
+			})
 		}
-	} else {
-		fmt.Println("\nNo standing order for GetOrder / ModifyOrder / CancelOrder tests.")
+
+		// CancelAllOrders cancels every open order on the account, so it only runs
+		// when all open orders are ones this run placed.
+		foreign := foreignOpenOrders(client)
+		runAPI("CancelAllOrders", len(foreign) > 0, &results, func() (any, error) {
+			if len(foreign) > 0 {
+				return nil, fmt.Errorf("skipped: account has open orders this run did not place: %v", foreign)
+			}
+			return "ok", client.CancelAllOrders()
+		})
 	}
 
-	printSummary(results)
+	saved := client.GetToken()
+	runAPI("InvalidateSession", false, &results, func() (any, error) {
+		client.SetToken("")
+		if client.GetToken() != "" {
+			return nil, fmt.Errorf("token still set")
+		}
+		client.SetToken(saved)
+		return "session cleared and restored", nil
+	})
+
+	failed := printSummary(results)
 
 	skipStreams := *noStreams || truthy(os.Getenv("SKIP_STREAMS"))
 	if skipStreams {
 		fmt.Println("\nSkipping WebSockets (unset SKIP_STREAMS / omit -no-streams to test streams).")
+		if failed > 0 {
+			os.Exit(1)
+		}
 		return
 	}
 	runStreams(client, *streamSec)
+	if failed > 0 {
+		os.Exit(1)
+	}
 }
 
 func runAPI(name string, optional bool, results *[]apiResult, fn func() (any, error)) {
@@ -316,7 +539,7 @@ func appendLog(entry apiResult) {
 	_, _ = f.Write(append(line, '\n'))
 }
 
-func printSummary(results []apiResult) {
+func printSummary(results []apiResult) int {
 	ok, fail, skip := 0, 0, 0
 	for _, r := range results {
 		switch r.Status {
@@ -333,6 +556,7 @@ func printSummary(results []apiResult) {
 	for _, r := range results {
 		fmt.Printf("  [%s] %s\n", r.Status, r.API)
 	}
+	return fail
 }
 
 func truncateJSON(v any, max int) string {
@@ -353,11 +577,27 @@ func truthy(s string) bool {
 
 func isStanding(status string) bool {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case "OPEN", "TRIGGER_PENDING", "PARTIALLY_FILLED", "PENDING":
+	case "OPEN", "TRIGGER_PENDING", "PARTIALLY_FILLED":
 		return true
 	default:
 		return false
 	}
+}
+
+func isPending(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "PENDING", "PENDINGNEW", "PENDING_NEW":
+		return true
+	default:
+		return false
+	}
+}
+
+func errIfPending(orderNo, status string) error {
+	if !isPending(status) {
+		return nil
+	}
+	return fmt.Errorf("order %s stuck in %s: exchange connectivity binary is down", orderNo, status)
 }
 
 func safeLimitPrice(client *arrow.Client, symbol string) string {
@@ -376,43 +616,194 @@ func safeLimitPrice(client *arrow.Client, symbol string) string {
 	return fmt.Sprintf("%.0f", price*100)
 }
 
-func placeTestOrder(client *arrow.Client) (*arrow.OrderResponse, error) {
-	symbol := testSymbol
-	if s := strings.TrimSpace(os.Getenv("TEST_ORDER_SYMBOL")); s != "" {
-		symbol = s
+func firstInstrumentRows(client *arrow.Client, segment arrow.InstrumentSegment, n int) ([][]string, error) {
+	rows, err := client.GetInstruments(segment)
+	if err != nil {
+		return nil, err
 	}
-	quantity := "1"
-	if q := strings.TrimSpace(os.Getenv("TEST_ORDER_QUANTITY")); q != "" {
-		quantity = q
+	if len(rows) < n {
+		n = len(rows)
 	}
-	order := arrow.OrderRequest{
-		Exchange:         string(arrow.ExchangeNSE),
-		Symbol:           symbol,
-		Quantity:         quantity,
-		Product:          string(arrow.ProductCNC),
-		TransactionType:  string(arrow.TransactionTypeBuy),
-		OrderType:        string(arrow.OrderTypeLimit),
-		Price:            safeLimitPrice(client, symbol),
-		Validity:         string(arrow.ValidityDAY),
-		MarketProtection: false,
-	}
-	fmt.Printf("PlaceOrder: %+v\n", order)
-	return client.PlaceOrder("regular", order)
+	return rows[:n], nil
 }
 
-func modifyTestOrder(client *arrow.Client, orderID string) (*arrow.OrderResponse, error) {
+func isMCXFORow(exchange, symbol string) bool {
+	ex := strings.ToUpper(strings.TrimSpace(exchange))
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	return ex == "MCXFO" || ex == "MCX" || strings.HasPrefix(sym, "GOLDPETAL")
+}
+
+func filterMCXFOOrders(orders []arrow.OrderDetails) []arrow.OrderDetails {
+	out := []arrow.OrderDetails{}
+	for _, o := range orders {
+		if isMCXFORow(o.Exchange, o.Symbol) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+func filterMCXFOPositions(pos []arrow.Position) []arrow.Position {
+	out := []arrow.Position{}
+	for _, p := range pos {
+		if isMCXFORow(p.Exchange, p.Symbol) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func filterMCXFOTrades(trades []arrow.Trade) []arrow.Trade {
+	out := []arrow.Trade{}
+	for _, t := range trades {
+		if isMCXFORow(t.Exchange, t.Symbol) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func limitPriceFor(client *arrow.Client, exchange arrow.Exchange, symbol string) string {
+	q, err := client.GetQuote(exchange, symbol, arrow.InfoQuoteLTP)
+	if err != nil {
+		return "100"
+	}
+	ltp, _ := strconv.ParseFloat(fmt.Sprint(q["ltp"]), 64)
+	if ltp > 10_000 {
+		ltp /= 100
+	}
+	price := ltp * 0.5
+	if price < 1 {
+		price = 1
+	}
+	if exchange == arrow.ExchangeMCXFO {
+		return fmt.Sprintf("%.0f", price)
+	}
+	return fmt.Sprintf("%.0f", price*100)
+}
+
+func runOrderLifecycle(client *arrow.Client, label string, exchange arrow.Exchange, symbol string, product arrow.Product, quantity string, optional bool, results *[]apiResult) {
+	price := limitPriceFor(client, exchange, symbol)
 	order := arrow.OrderRequest{
-		Exchange:         string(arrow.ExchangeNFO),
-		Symbol:           testSymbol,
-		Quantity:         "65",
-		Product:          string(arrow.ProductNRML),
+		Exchange:         string(exchange),
+		Symbol:           symbol,
+		Quantity:         quantity,
+		Product:          string(product),
 		TransactionType:  string(arrow.TransactionTypeBuy),
 		OrderType:        string(arrow.OrderTypeLimit),
-		Price:            "605",
+		Price:            price,
 		Validity:         string(arrow.ValidityDAY),
-		MarketProtection: false,
+		MarketProtection: exchange == arrow.ExchangeNSE,
 	}
-	return client.ModifyOrder("regular", orderID, order)
+	var orderNo string
+	runAPI("PlaceOrder ("+label+")", optional, results, func() (any, error) {
+		resp, err := client.PlaceOrder("regular", order)
+		if err != nil {
+			return nil, err
+		}
+		orderNo = resp.Data.OrderNo
+		placedOrders[orderNo] = true
+		return resp, nil
+	})
+	if orderNo == "" {
+		return
+	}
+	// PENDING is always a required failure: the exchange-connectivity binary is down.
+	runAPI("GetOrder ("+label+")", false, results, func() (any, error) {
+		details, err := client.GetOrder(orderNo)
+		if err != nil {
+			return nil, err
+		}
+		status := ""
+		if details != nil && len(details.Data) > 0 {
+			status = details.Data[0].OrderStatus
+		}
+		if err := errIfPending(orderNo, status); err != nil {
+			return nil, err
+		}
+		return details, nil
+	})
+	details, err := client.GetOrder(orderNo)
+	if err != nil || details == nil {
+		return
+	}
+	id := orderNo
+	status := ""
+	if len(details.Data) > 0 {
+		if details.Data[0].ID != "" {
+			id = details.Data[0].ID
+		}
+		placedOrders[id] = true
+		status = details.Data[0].OrderStatus
+	}
+	if isPending(status) {
+		return
+	}
+	if !isStanding(status) {
+		fmt.Printf("\n⊘ ModifyOrder/CancelOrder (%s) skipped (status: %s)\n", label, status)
+		return
+	}
+	mod := order
+	if p, err := strconv.ParseFloat(price, 64); err == nil && p > 1 {
+		mod.Price = fmt.Sprintf("%.0f", p-1)
+	}
+	runAPI("ModifyOrder ("+label+")", true, results, func() (any, error) {
+		return client.ModifyOrder("regular", id, mod)
+	})
+	runAPI("CancelOrder ("+label+")", true, results, func() (any, error) {
+		return "cancelled", client.CancelOrder("regular", id)
+	})
+}
+
+func requireOrderNotPending(client *arrow.Client, orderNo string) (*arrow.OrderDetailsResponse, error) {
+	details, err := client.GetOrder(orderNo)
+	if err != nil {
+		return nil, err
+	}
+	status := ""
+	if details != nil && len(details.Data) > 0 {
+		status = details.Data[0].OrderStatus
+	}
+	if err := errIfPending(orderNo, status); err != nil {
+		return nil, err
+	}
+	return details, nil
+}
+
+func placeFOLimitBuy(client *arrow.Client, oc arrow.OptionChainSymbolsByCategory, exchange arrow.Exchange, index, ocKey, prefix, quantity string) (*arrow.OrderResponse, error) {
+	exs := oc["indices"][ocKey]
+	if len(exs) == 0 {
+		return nil, fmt.Errorf("no expiries for %s", ocKey)
+	}
+	q, err := client.GetQuote(arrow.ExchangeINDEX, index, arrow.InfoQuoteLTP)
+	if err != nil {
+		return nil, err
+	}
+	ltp, _ := strconv.ParseFloat(fmt.Sprint(q["ltp"]), 64)
+	if ltp > 10_000 {
+		ltp /= 100
+	}
+	strike := int(ltp) - int(ltp)%100
+	parts := strings.Split(exs[0], "-")
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("bad expiry %q", exs[0])
+	}
+	year := parts[2]
+	if len(year) == 4 {
+		year = year[2:]
+	}
+	symbol := fmt.Sprintf("%s%s%s%sC%d", prefix, parts[0], parts[1], year, strike)
+	price := limitPriceFor(client, exchange, symbol)
+	return client.PlaceOrder("regular", arrow.OrderRequest{
+		Exchange:        string(exchange),
+		Symbol:          symbol,
+		Quantity:        quantity,
+		Product:         string(arrow.ProductNRML),
+		TransactionType: string(arrow.TransactionTypeBuy),
+		OrderType:       string(arrow.OrderTypeLimit),
+		Price:           price,
+		Validity:        string(arrow.ValidityDAY),
+	})
 }
 
 func runStreams(client *arrow.Client, streamSec int) {
@@ -537,6 +928,83 @@ func runStreams(client *arrow.Client, streamSec int) {
 
 	<-ctx.Done()
 	streamLog.Printf("streams stopped: %v", ctx.Err())
+}
+
+// nearestMCXFuture returns the trading symbol and token of the earliest
+// unexpired future for underlying, e.g. GOLDPETAL30NOV26F.
+func nearestMCXFuture(client *arrow.Client, underlying string, now time.Time) (string, string, error) {
+	rows, err := client.GetInstruments(arrow.InstrumentSegmentMCX)
+	if err != nil {
+		return "", "", err
+	}
+	if len(rows) == 0 {
+		return "", "", fmt.Errorf("empty mcx instrument list")
+	}
+	col := map[string]int{}
+	for i, h := range rows[0] {
+		col[h] = i
+	}
+	ts, tok := col["TradingSymbol"], col["Token"]
+	today := now.Truncate(24 * time.Hour)
+	var best, bestTok string
+	var bestExp time.Time
+	for _, r := range rows[1:] {
+		if len(r) <= ts || len(r) <= tok {
+			continue
+		}
+		sym := r[ts]
+		// Futures look like <UNDERLYING><DDMONYY>F.
+		if !strings.HasPrefix(sym, underlying) || !strings.HasSuffix(sym, "F") || len(sym) != len(underlying)+8 {
+			continue
+		}
+		exp, err := time.Parse("02Jan06", sym[len(underlying):len(sym)-1])
+		if err != nil || exp.Before(today) {
+			continue
+		}
+		if best == "" || exp.Before(bestExp) {
+			best, bestTok, bestExp = sym, r[tok], exp
+		}
+	}
+	if best == "" {
+		return "", "", fmt.Errorf("no live %s future in mcx instruments", underlying)
+	}
+	return best, bestTok, nil
+}
+
+// foreignOpenOrders lists open order IDs this run did not place. A failed order-book
+// read counts as foreign, so cleanup is skipped rather than guessing.
+func foreignOpenOrders(client *arrow.Client) []string {
+	orders, err := client.GetOrderBook()
+	if err != nil {
+		return []string{"orderbook error: " + err.Error()}
+	}
+	var out []string
+	for _, o := range orders {
+		if (isStanding(o.OrderStatus) || isPending(o.OrderStatus)) && !placedOrders[o.ID] {
+			out = append(out, o.ID)
+		}
+	}
+	return out
+}
+
+func tokenFromQuote(q map[string]any) string {
+	switch v := q["token"].(type) {
+	case float64:
+		return strconv.FormatInt(int64(v), 10)
+	case json.Number:
+		return v.String()
+	case string:
+		return strings.TrimSpace(v)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	default:
+		if v == nil {
+			return ""
+		}
+		return strings.TrimSpace(fmt.Sprint(v))
+	}
 }
 
 func instrumentTokenFromEnv() int32 {

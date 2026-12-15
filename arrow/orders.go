@@ -24,6 +24,7 @@ type OrderRequest struct {
 	Remarks          string `json:"remarks,omitempty"`      // Custom Remarks for order tracking (optional).
 	MarketProtection bool   `json:"mpp"`                    // Market protection flag; defaults to false when not set.
 	TriggerPrice     string `json:"triggerPrice,omitempty"` // Trigger price for SL orders.
+	AlgoID           string `json:"algoID,omitempty"`       // Registered NSE algo ID, when placing an algo order.
 }
 
 // OrderResponse represents the API response after placing an order.

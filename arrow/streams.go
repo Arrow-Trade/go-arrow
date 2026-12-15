@@ -127,6 +127,12 @@ func (s *DataStream) ReadTicks(ctx context.Context, onTick func(MarketTick), onE
 			}
 			return
 		}
+		if len(payload) > 0 && payload[0] == '{' {
+			if onError != nil {
+				onError(fmt.Errorf("data stream: %s", payload))
+			}
+			return
+		}
 		if len(payload) < 13 {
 			// Heartbeats / control payloads (e.g. 1 byte) — ignore.
 			continue

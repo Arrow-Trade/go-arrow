@@ -188,6 +188,27 @@ func (c *Client) PlaceOrder(orderType string, order OrderRequest) (*OrderRespons
 	return &result, nil
 }
 
+// BasketOrderResponse is the result of PlaceBasketOrder: one order number per leg, in request order.
+type BasketOrderResponse struct {
+	OrderNo     []string `json:"orderNo"`
+	RequestTime string   `json:"requestTime"`
+}
+
+// PlaceBasketOrder places up to 50 regular orders in one call (POST /order/regular/basket).
+// Every leg is validated first; if any leg is invalid nothing is placed and the error names its index.
+// Success means the orders were sent to the exchange, which can still reject a leg on its own:
+// check each order number in the order book or order updates.
+func (c *Client) PlaceBasketOrder(orders []OrderRequest) (*BasketOrderResponse, error) {
+	if len(orders) == 0 || len(orders) > 50 {
+		return nil, fmt.Errorf("basket must have 1 to 50 orders, got %d", len(orders))
+	}
+	var placed BasketOrderResponse
+	if err := c.scheduledOrderCall("/order/regular/basket", "POST", orders, &placed); err != nil {
+		return nil, fmt.Errorf("basket order placement failed: %w", err)
+	}
+	return &placed, nil
+}
+
 // ModifyOrder modifies an existing order.
 //
 // It sends a PATCH request to the API endpoint "/order/{variety}/{orderID}" with the modified order details.

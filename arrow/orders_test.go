@@ -157,3 +157,53 @@ func TestCancelAllOrdersCancelsStandingOnly(t *testing.T) {
 		t.Fatalf("cancelled = %v, want open-1 and pending-1", cancelled)
 	}
 }
+
+func TestPlaceBasketOrder(t *testing.T) {
+	client, server := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/order/regular/basket" {
+			t.Fatalf("got %s %s, want POST /order/regular/basket", r.Method, r.URL.Path)
+		}
+		body, err := readBody(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var legs []map[string]any
+		if err := json.Unmarshal(body, &legs); err != nil {
+			t.Fatal(err)
+		}
+		if len(legs) != 2 || legs[0]["symbol"] != "IDEA-EQ" || legs[1]["symbol"] != "AXISBANK-EQ" || legs[1]["price"] != "1400" {
+			t.Fatalf("legs = %v", legs)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"requestTime":"2026-12-15T10:00:00+05:30","orderNo":["26121501000101","26121501000102"]}}`))
+	})
+	defer server.Close()
+
+	leg := func(symbol, price, qty string) OrderRequest {
+		return OrderRequest{Exchange: "NSE", Symbol: symbol, Quantity: qty, DisclosedQty: "0", Product: "I",
+			TransactionType: "B", OrderType: "LMT", Price: price, Validity: "DAY"}
+	}
+	resp, err := client.PlaceBasketOrder([]OrderRequest{leg("IDEA-EQ", "8", "2"), leg("AXISBANK-EQ", "1400", "1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.OrderNo) != 2 || resp.OrderNo[1] != "26121501000102" {
+		t.Fatalf("orderNo = %v", resp.OrderNo)
+	}
+}
+
+func TestPlaceBasketOrderRejectsBadSizeAndInvalidLeg(t *testing.T) {
+	if _, err := (&Client{}).PlaceBasketOrder(nil); err == nil {
+		t.Fatal("empty basket: want error")
+	}
+	client, server := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"status":"failure","message":"invalid trading symbol at index 1","errorCode":400}`))
+	})
+	defer server.Close()
+	_, err := client.PlaceBasketOrder([]OrderRequest{{Symbol: "IDEA-EQ"}, {Symbol: "NOPE"}})
+	if err == nil || !strings.Contains(err.Error(), "invalid trading symbol at index 1") {
+		t.Fatalf("err = %v, want the server message", err)
+	}
+}
